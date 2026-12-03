@@ -43,9 +43,16 @@ touch("$SB/_secret/alerte-newsletter.txt");
 
 $BOITE = "$SB/boite.jsonl";                        // boîte aux lettres factice
 $REEL  = "$SB/smtp-reel";                          // présent → PHPMailer réel (port fermé)
+$RBL   = "$SB/smtp-rbl";                           // présent → refus « liste noire » de la messagerie, qui cite
+                                                   // l'adresse écrite dedans (« @destinataire » = celle du visiteur)
 $PRE   = sys_get_temp_dir() . '/nsy-newsletter-sb-prepend.php';
 file_put_contents($PRE, "<?php\nif (!is_file(" . var_export($REEL, true) . ")) {\n"
     . "    \$GLOBALS['NL_ENVOI_MAIL'] = static function (array \$m): void {\n"
+    . "        if (is_file(" . var_export($RBL, true) . ")) {\n"
+    . "            \$qui = trim((string) file_get_contents(" . var_export($RBL, true) . "));\n"
+    . "            if (\$qui === '@destinataire') \$qui = \$m['a'];\n"
+    . "            throw new RuntimeException('SMTP Error: data not accepted.SMTP server error: DATA END command failed Detail: ' . \$qui . ' is rbl blacklisted - http://chk.me/rbl   SMTP code: 554 Additional SMTP info: 5.7.1');\n"
+    . "        }\n"
     . "        file_put_contents(" . var_export($BOITE, true) . ", json_encode(\$m, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . \"\\n\", FILE_APPEND);\n"
     . "    };\n}\n");
 $HOTE = sys_get_temp_dir() . '/nsy-newsletter-sb-journal-hebergeur.log';   // stderr de php -S
@@ -246,6 +253,30 @@ resetLimits();
 for ($i = 1; $i <= 10; $i++) inscrire("lot$i@exemple.fr");
 [$c, $b] = inscrire('lot11@exemple.fr');
 t('11ᵉ inscription du jour depuis la même IP → 429 visible', $c === 429 && str_contains($b, 'réessayez demain') && fiche('lot11@exemple.fr') === null, "code $c $b");
+resetLimits();
+
+// ── Messagerie : adresse du visiteur sur liste noire (owner, 03/12/2026) ──
+resetLimits();
+file_put_contents($RBL, '@destinataire');
+$avant = count(boite());
+$alertes = substr_count((string) @file_get_contents("$SB/_secret/alertes.log"), '| newsletter |');
+[$c, $b] = inscrire('liste.noire@exemple.fr', 'en');
+t('adresse sur liste noire → 400, le visiteur est invité à changer d\'adresse', $c === 400 && str_contains($b, 'another email address'), "code $c $b");
+t('… rien d\'enregistré, aucun mail', fiche('liste.noire@exemple.fr') === null && count(boite()) === $avant);
+t('… événement adresse_refusee (pas erreur_envoi)', (dernierEvenement()['issue'] ?? '') === 'adresse_refusee', json_encode(dernierEvenement()));
+t('… AUCUNE alerte owner tentée (ce n\'est pas une panne)',
+    substr_count((string) @file_get_contents("$SB/_secret/alertes.log"), '| newsletter |') === $alertes);
+$diag = (string) @file_get_contents("$SB/_secret/newsletter-diag.log");
+t('… trace dans newsletter-diag.log, adresse masquée', str_contains($diag, 'liste noire') && !str_contains($diag, 'liste.noire@exemple.fr'), $diag);
+[$c, $b] = inscrire('liste.noire@exemple.fr');
+t('… même refus en français', $c === 400 && str_contains($b, 'autre adresse'), "code $c $b");
+// Notre propre adresse d'expédition sur liste noire : c'est une PANNE, l'alerte doit partir.
+file_put_contents($RBL, 'sandbox@example.invalid');
+[$c, $b] = inscrire('visiteur.sain@exemple.fr');
+t('notre expéditeur sur liste noire → 500 « n\'a pas pu partir », événement erreur_envoi',
+    $c === 500 && str_contains($b, 'n\'a pas pu partir') && (dernierEvenement()['issue'] ?? '') === 'erreur_envoi', "code $c $b");
+t('… alerte owner tentée', substr_count((string) @file_get_contents("$SB/_secret/alertes.log"), '| newsletter |') === $alertes + 1);
+@unlink($RBL);
 resetLimits();
 
 // ── SMTP réel sur port fermé : échec visible, rien d'enregistré ──

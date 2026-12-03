@@ -111,6 +111,7 @@ const NL_ISSUES = [
     'origine'         => 'Origine étrangère au site',
     'invalide'        => 'Adresse invalide',
     'plafond'         => 'Plafond journalier par IP',
+    'adresse_refusee' => 'Adresse du visiteur sur liste noire de la messagerie (aucun mail, sans alerte)',
     'erreur_envoi'    => 'Erreur d\'envoi du mail de confirmation',
     'erreur_config'   => 'Erreur de configuration',
     'erreur_stockage' => 'Erreur de stockage',
@@ -475,6 +476,7 @@ function nl_textes(string $langue): array
             'origine'     => 'Sign-up refused: the form must be sent from the website.',
             'indispo'     => 'Sign-up is unavailable right now — please try again in a few minutes.',
             'envoi'       => 'The confirmation email could not be sent — please try again in a few minutes.',
+            'refusee'     => 'Our mail server refuses to write to this address — please try another email address.',
             'methode'     => 'Method not allowed.',
             'retour'      => 'Read the journal',
             'p_ok'        => ['Check your inbox', "Confirm your subscription with the link in the email we have just sent you. If it is not there, check your spam folder."],
@@ -509,6 +511,7 @@ function nl_textes(string $langue): array
         'origine'     => 'Inscription refusée : le formulaire doit être envoyé depuis le site.',
         'indispo'     => 'Inscription impossible pour le moment — réessayez dans quelques minutes.',
         'envoi'       => 'L\'e-mail de confirmation n\'a pas pu partir — réessayez dans quelques minutes.',
+        'refusee'     => 'Notre messagerie refuse d\'écrire à cette adresse — essayez avec une autre adresse e-mail.',
         'methode'     => 'Méthode non autorisée.',
         'retour'      => 'Lire le journal',
         'p_ok'        => ['Vérifiez votre boîte mail', 'Confirmez votre inscription par le lien de l\'e-mail que nous venons de vous envoyer. Ne le voyez-vous pas ? Regardez dans les indésirables.'],
@@ -579,6 +582,24 @@ function nl_message_confirmation(string $email, string $langue, string $jeton): 
     $texte = $m['titre'] . "\n\n" . $m['corps'] . "\n" . $m['agir_texte'] . "\n" . $lien . "\n\n" . $m['ignorer']
         . "\n\n—\n" . NL_SITE_NOM . ' · ' . NL_SITE_URL . "\n";
     return ['a' => $email, 'sujet' => $m['sujet'], 'html' => $html, 'texte' => $texte];
+}
+
+/**
+ * Le refus d'envoi vient-il de l'adresse DU VISITEUR, sur liste noire ? (owner, 03/12/2026)
+ * La messagerie d'Infomaniak répond « 554 5.7.1 … <adresse> is rbl blacklisted -
+ * http://chk.me/rbl » quand l'adresse citée a servi à du spam ou à de l'hameçonnage ;
+ * ce n'est pas une panne du site, l'alerte au owner n'a pas lieu d'être (vécu sur prv-concept.com le
+ * 03/12/2026 à 9 h 58 : inscription depuis la page anglaise, l'alerte partie à la même
+ * seconde, du même expéditeur, a été acceptée). On ne conclut ainsi QUE si l'adresse
+ * citée est exactement celle du destinataire : si c'était un jour notre adresse
+ * d'expédition, chaque inscription échouerait de la même façon et l'alerte doit partir.
+ */
+function nl_adresse_refusee(string $erreur, string $destinataire): bool
+{
+    if (!preg_match('/([^\s<>()\[\]"\'@,;:]+@[^\s<>()\[\]"\'@,;:]+)\s+is\s+rbl\s+blacklisted/i', $erreur, $m)) {
+        return false;
+    }
+    return strtolower(trim($m[1], '.')) === strtolower($destinataire);
 }
 
 /**
@@ -762,12 +783,18 @@ function nl_action_inscrire(): never
     try {
         nl_envoyer($config, nl_message_confirmation($email, $langue, $res['jeton']));
     } catch (Throwable $e) {
-        nl_diag('SMTP (confirmation) : ' . $e->getMessage());
+        $refusee = nl_adresse_refusee($e->getMessage(), $email);
+        nl_diag(($refusee ? 'adresse du visiteur refusée par la messagerie (liste noire), sans alerte : ' : 'SMTP (confirmation) : ')
+            . $e->getMessage());
         $annul = nl_modifier(NL_STOCK, static function (array &$ab) use ($email, $res): bool {
             return nl_annuler($ab, $email, $res['jeton'], $res['precedent']);
         });
         if (!$annul['ok']) {
             nl_diag('annulation impossible après échec SMTP : ' . $annul['raison']);
+        }
+        if ($refusee) {                                    // pas une panne : le visiteur change d'adresse
+            nl_evenement('adresse_refusee', ['lang' => $langue]);
+            nl_repondre_inscription($langue, $T['refusee'], 400);
         }
         nl_evenement('erreur_envoi', ['lang' => $langue]);
         if (function_exists('nsy_alerte_owner')) {

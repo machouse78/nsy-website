@@ -246,6 +246,20 @@ t('newsletter.php : aucun error_log() sans destination', $nus === [], json_encod
 t('newsletter.php : aucun error_log() du tout (les traces passent par nl_diag)',
     !preg_match('/\berror_log\s*\(/', preg_replace('#/\*.*?\*/|//[^\n]*#s', '', (string) file_get_contents(dirname(__DIR__) . '/newsletter.php'))));
 
+// ── Refus « liste noire » de la messagerie (owner, 03/12/2026) ──
+$rbl = static fn(string $qui): string => 'SMTP Error: data not accepted.SMTP server error: DATA END command failed Detail: '
+    . $qui . ' is rbl blacklisted - http://chk.me/rbl   SMTP code: 554 Additional SMTP info: 5.7.1';
+t('liste noire : l\'adresse citée est celle du visiteur → adresse refusée', nl_adresse_refusee($rbl('spam.bot@exemple.fr'), 'spam.bot@exemple.fr'));
+t('… insensible à la casse', nl_adresse_refusee($rbl('Spam.Bot@Exemple.FR'), 'spam.bot@exemple.fr'));
+t('… notre adresse d\'expédition citée → PAS une adresse refusée (l\'alerte doit partir)',
+    !nl_adresse_refusee($rbl('contact@nsy.fr'), 'visiteur@exemple.fr'));
+t('… adresse voisine (sous-chaîne) → pas confondue', !nl_adresse_refusee($rbl('xspam@exemple.fr'), 'spam@exemple.fr'));
+t('… panne ordinaire (connexion, authentification) → pas une adresse refusée',
+    !nl_adresse_refusee('SMTP Error: Could not connect to SMTP host. Failed to connect to server', 'visiteur@exemple.fr')
+    && !nl_adresse_refusee('SMTP Error: Could not authenticate.', 'visiteur@exemple.fr'));
+t('… les deux messages au visiteur existent (FR / EN)',
+    str_contains(nl_textes('fr')['refusee'], 'autre adresse') && str_contains(nl_textes('en')['refusee'], 'another email address'));
+
 // ── Aucun avertissement PHP pendant toute la suite ──
 t('aucun avertissement PHP émis (E_ALL, PHP ' . PHP_VERSION . ')', $AVERTISSEMENTS === [], implode(' | ', $AVERTISSEMENTS));
 
