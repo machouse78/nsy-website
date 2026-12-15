@@ -109,6 +109,7 @@ cp not-just-websites-video-3d-ai.html deploy/
 cp site-ia-en-un-week-end.html deploy/
 cp ai-website-in-a-weekend.html deploy/
 cp stats-collector.php deploy/
+cp kpi-garde.php       deploy/   # chien de garde des collectes KPI (déplacé de prv-concept.com le 15/12/2026)
 mkdir -p deploy/stats
 # Tout ce que stats/index.html appelle doit figurer ici — la vérification en fin
 # de script (« références broken dans stats/index.html ») le rappelle à l'ordre.

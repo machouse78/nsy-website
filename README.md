@@ -137,6 +137,15 @@ Une page HTML par langue (pas de build, SEO propre), avec slugs **réellement tr
   collecte) qui ne renvoie que deux dates — la dernière journée collectée et la
   dernière écriture du carnet des stories — à un chien de garde externe qui alerte
   par courriel. Sans le fichier de clé, le mode n'existe pas (404).
+- **Le chien de garde vit ICI depuis le 15/12/2026** (`kpi-garde.php`, tâche planifiée
+  quotidienne à 4 h, URL dans `_secret/kpi-cron-url.txt`). Il surveille **nsy.fr**
+  (lu sur place), **prv-concept.com** et **lecerfthym.fr** (par leur mode `garde`,
+  configuré dans `_secret/kpi-garde.php`) et prévient par courriel sous l'identité
+  de NSY. Il a vécu sur prv-concept.com du 18/09 au 15/12/2026 : ses alertes
+  partaient alors sous l'identité de PRV, logo compris, même quand elles portaient
+  sur un autre site. Sa clé d'appel lui est PROPRE (`_secret/kpi-garde-cron.key`) :
+  une clé erronée dans les tâches de collecte ne doit pas le faire taire en même
+  temps qu'elle arrête la collecte.
 - **Compteurs de vues / « j'aime » du journal** : barre discrète sous la date de
   chaque article (`journal-stats.php`, stockage fichier dans `_secret/`, aucun
   contenu personnel — des agrégats par article, un seul compteur pour la paire
