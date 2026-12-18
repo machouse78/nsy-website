@@ -260,6 +260,23 @@ t('… panne ordinaire (connexion, authentification) → pas une adresse refusé
 t('… les deux messages au visiteur existent (FR / EN)',
     str_contains(nl_textes('fr')['refusee'], 'autre adresse') && str_contains(nl_textes('en')['refusee'], 'another email address'));
 
+// ── Refus « Domain not found » : domaine de l'adresse inexistant (owner, 18/12/2026) ──
+$dom = static fn(string $qui, string $cote = 'Recipient'): string => 'SMTP Error: The following recipients failed: '
+    . $qui . ': <' . $qui . '>: ' . $cote . ' address rejected: Domain not found' . "\n";
+t('domaine inexistant : adresse du visiteur citée → domaine inconnu', nl_domaine_inconnu($dom('jean@gmial.con'), 'jean@gmial.con'));
+t('… insensible à la casse', nl_domaine_inconnu($dom('Jean@GMIAL.con'), 'jean@gmial.con'));
+t('… autre adresse citée → pas confondue', !nl_domaine_inconnu($dom('autre@gmial.con'), 'jean@gmial.con'));
+t('… refus côté « Sender » (notre expéditeur) → PAS un domaine inconnu du visiteur (l\'alerte doit partir)',
+    !nl_domaine_inconnu('SMTP Error: The following recipients failed: jean@gmial.con: <contact@nsy.fr>: Sender address rejected: Domain not found', 'jean@gmial.con')
+    && !nl_domaine_inconnu($dom('jean@gmial.con', 'Sender'), 'jean@gmial.con'));
+t('… liste noire et panne ordinaire → pas un domaine inconnu',
+    !nl_domaine_inconnu($rbl('spam.bot@exemple.fr'), 'spam.bot@exemple.fr')
+    && !nl_domaine_inconnu('SMTP Error: Could not connect to SMTP host. Failed to connect to server', 'visiteur@exemple.fr'));
+t('… et un domaine inconnu n\'est pas pris pour une liste noire', !nl_adresse_refusee($dom('jean@gmial.con'), 'jean@gmial.con'));
+t('… les deux messages au visiteur existent (FR / EN)',
+    str_contains(nl_textes('fr')['domaine'], 'n\'existe pas') && str_contains(nl_textes('en')['domaine'], 'does not exist'));
+t('… issue domaine_inconnu déclarée', isset(NL_ISSUES['domaine_inconnu']));
+
 // ── Aucun avertissement PHP pendant toute la suite ──
 t('aucun avertissement PHP émis (E_ALL, PHP ' . PHP_VERSION . ')', $AVERTISSEMENTS === [], implode(' | ', $AVERTISSEMENTS));
 

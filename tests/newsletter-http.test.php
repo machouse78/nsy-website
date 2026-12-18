@@ -45,6 +45,8 @@ $BOITE = "$SB/boite.jsonl";                        // boîte aux lettres factice
 $REEL  = "$SB/smtp-reel";                          // présent → PHPMailer réel (port fermé)
 $RBL   = "$SB/smtp-rbl";                           // présent → refus « liste noire » de la messagerie, qui cite
                                                    // l'adresse écrite dedans (« @destinataire » = celle du visiteur)
+$DOM   = "$SB/smtp-domaine";                       // présent → refus « Domain not found » ; contenu = côté refusé
+                                                   // (« Recipient » = le visiteur, « Sender » = notre expéditeur)
 $PRE   = sys_get_temp_dir() . '/nsy-newsletter-sb-prepend.php';
 file_put_contents($PRE, "<?php\nif (!is_file(" . var_export($REEL, true) . ")) {\n"
     . "    \$GLOBALS['NL_ENVOI_MAIL'] = static function (array \$m): void {\n"
@@ -52,6 +54,11 @@ file_put_contents($PRE, "<?php\nif (!is_file(" . var_export($REEL, true) . ")) {
     . "            \$qui = trim((string) file_get_contents(" . var_export($RBL, true) . "));\n"
     . "            if (\$qui === '@destinataire') \$qui = \$m['a'];\n"
     . "            throw new RuntimeException('SMTP Error: data not accepted.SMTP server error: DATA END command failed Detail: ' . \$qui . ' is rbl blacklisted - http://chk.me/rbl   SMTP code: 554 Additional SMTP info: 5.7.1');\n"
+    . "        }\n"
+    . "        if (is_file(" . var_export($DOM, true) . ")) {\n"
+    . "            \$cote = trim((string) file_get_contents(" . var_export($DOM, true) . "));\n"
+    . "            \$qui = \$cote === 'Sender' ? 'sandbox@example.invalid' : \$m['a'];\n"
+    . "            throw new RuntimeException('SMTP Error: The following recipients failed: ' . \$m['a'] . ': <' . \$qui . '>: ' . \$cote . ' address rejected: Domain not found' . \"\\n\");\n"
     . "        }\n"
     . "        file_put_contents(" . var_export($BOITE, true) . ", json_encode(\$m, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . \"\\n\", FILE_APPEND);\n"
     . "    };\n}\n");
@@ -277,6 +284,29 @@ t('notre expéditeur sur liste noire → 500 « n\'a pas pu partir », événeme
     $c === 500 && str_contains($b, 'n\'a pas pu partir') && (dernierEvenement()['issue'] ?? '') === 'erreur_envoi', "code $c $b");
 t('… alerte owner tentée', substr_count((string) @file_get_contents("$SB/_secret/alertes.log"), '| newsletter |') === $alertes + 1);
 @unlink($RBL);
+resetLimits();
+
+// ── Messagerie : domaine de l'adresse du visiteur inexistant (owner, 18/12/2026) ──
+file_put_contents($DOM, 'Recipient');
+$avant = count(boite());
+$alertes = substr_count((string) @file_get_contents("$SB/_secret/alertes.log"), '| newsletter |');
+[$c, $b] = inscrire('jean@gmial.con');
+t('domaine inexistant → 400, le visiteur est invité à vérifier son adresse', $c === 400 && str_contains($b, 'n\'existe pas'), "code $c $b");
+t('… rien d\'enregistré, aucun mail', fiche('jean@gmial.con') === null && count(boite()) === $avant);
+t('… événement domaine_inconnu (pas erreur_envoi)', (dernierEvenement()['issue'] ?? '') === 'domaine_inconnu', json_encode(dernierEvenement()));
+t('… AUCUNE alerte owner tentée (ce n\'est pas une panne)',
+    substr_count((string) @file_get_contents("$SB/_secret/alertes.log"), '| newsletter |') === $alertes);
+$diag = (string) @file_get_contents("$SB/_secret/newsletter-diag.log");
+t('… trace dans newsletter-diag.log, adresse masquée', str_contains($diag, 'domaine de l\'adresse du visiteur inexistant') && !str_contains($diag, 'jean@gmial.con'), $diag);
+[$c, $b] = inscrire('jean@gmial.con', 'en');
+t('… même refus en anglais', $c === 400 && str_contains($b, 'does not exist'), "code $c $b");
+// Refus côté « Sender » : c'est notre expéditeur qui est visé → PANNE, l'alerte doit partir.
+file_put_contents($DOM, 'Sender');
+[$c, $b] = inscrire('visiteur.sain2@exemple.fr');
+t('domaine de NOTRE expéditeur introuvable → 500 « n\'a pas pu partir », événement erreur_envoi',
+    $c === 500 && str_contains($b, 'n\'a pas pu partir') && (dernierEvenement()['issue'] ?? '') === 'erreur_envoi', "code $c $b");
+t('… alerte owner tentée', substr_count((string) @file_get_contents("$SB/_secret/alertes.log"), '| newsletter |') === $alertes + 1);
+@unlink($DOM);
 resetLimits();
 
 // ── SMTP réel sur port fermé : échec visible, rien d'enregistré ──

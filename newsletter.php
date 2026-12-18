@@ -112,6 +112,7 @@ const NL_ISSUES = [
     'invalide'        => 'Adresse invalide',
     'plafond'         => 'Plafond journalier par IP',
     'adresse_refusee' => 'Adresse du visiteur sur liste noire de la messagerie (aucun mail, sans alerte)',
+    'domaine_inconnu' => 'Domaine de l\'adresse du visiteur inexistant (aucun mail, sans alerte)',
     'erreur_envoi'    => 'Erreur d\'envoi du mail de confirmation',
     'erreur_config'   => 'Erreur de configuration',
     'erreur_stockage' => 'Erreur de stockage',
@@ -477,6 +478,7 @@ function nl_textes(string $langue): array
             'indispo'     => 'Sign-up is unavailable right now — please try again in a few minutes.',
             'envoi'       => 'The confirmation email could not be sent — please try again in a few minutes.',
             'refusee'     => 'Our mail server refuses to write to this address — please try another email address.',
+            'domaine'     => 'The domain of this email address does not exist — please check it for a typo.',
             'methode'     => 'Method not allowed.',
             'retour'      => 'Read the journal',
             'p_ok'        => ['Check your inbox', "Confirm your subscription with the link in the email we have just sent you. If it is not there, check your spam folder."],
@@ -512,6 +514,7 @@ function nl_textes(string $langue): array
         'indispo'     => 'Inscription impossible pour le moment — réessayez dans quelques minutes.',
         'envoi'       => 'L\'e-mail de confirmation n\'a pas pu partir — réessayez dans quelques minutes.',
         'refusee'     => 'Notre messagerie refuse d\'écrire à cette adresse — essayez avec une autre adresse e-mail.',
+        'domaine'     => 'Le domaine de cette adresse n\'existe pas — vérifiez l\'adresse (faute de frappe ?).',
         'methode'     => 'Méthode non autorisée.',
         'retour'      => 'Lire le journal',
         'p_ok'        => ['Vérifiez votre boîte mail', 'Confirmez votre inscription par le lien de l\'e-mail que nous venons de vous envoyer. Ne le voyez-vous pas ? Regardez dans les indésirables.'],
@@ -597,6 +600,26 @@ function nl_message_confirmation(string $email, string $langue, string $jeton): 
 function nl_adresse_refusee(string $erreur, string $destinataire): bool
 {
     if (!preg_match('/([^\s<>()\[\]"\'@,;:]+@[^\s<>()\[\]"\'@,;:]+)\s+is\s+rbl\s+blacklisted/i', $erreur, $m)) {
+        return false;
+    }
+    return strtolower(trim($m[1], '.')) === strtolower($destinataire);
+}
+
+/**
+ * Le refus vient-il d'une adresse DU VISITEUR dont le domaine n'existe pas ? (owner, 18/12/2026)
+ * La messagerie d'Infomaniak répond, au moment de désigner le destinataire,
+ * « <adresse>: Recipient address rejected: Domain not found » : faute de frappe
+ * (« gmial.com ») ou adresse inventée par un robot. Aucun mail ne pourra jamais
+ * partir vers elle ; ce n'est pas une panne du site, l'alerte au owner n'a pas lieu
+ * d'être (vécu sur nsy.fr les 17/12/2026 à 0 h 15 et 18/12/2026 à 17 h 13 : deux
+ * alertes « e-mail de confirmation impossible » pour ce seul motif). Mêmes
+ * précautions que nl_adresse_refusee() : seule l'adresse du destinataire, citée
+ * exactement, et seulement côté « Recipient » — un refus « Sender » viserait notre
+ * adresse d'expédition, et l'alerte doit partir.
+ */
+function nl_domaine_inconnu(string $erreur, string $destinataire): bool
+{
+    if (!preg_match('/<([^\s<>()\[\]"\'@,;:]+@[^\s<>()\[\]"\'@,;:]+)>:?\s*Recipient\s+address\s+rejected:\s*Domain\s+not\s+found/i', $erreur, $m)) {
         return false;
     }
     return strtolower(trim($m[1], '.')) === strtolower($destinataire);
@@ -783,18 +806,23 @@ function nl_action_inscrire(): never
     try {
         nl_envoyer($config, nl_message_confirmation($email, $langue, $res['jeton']));
     } catch (Throwable $e) {
-        $refusee = nl_adresse_refusee($e->getMessage(), $email);
-        nl_diag(($refusee ? 'adresse du visiteur refusée par la messagerie (liste noire), sans alerte : ' : 'SMTP (confirmation) : ')
-            . $e->getMessage());
+        /* Refus qui tiennent à l'adresse DU VISITEUR : pas une panne, pas d'alerte. */
+        $cause = nl_adresse_refusee($e->getMessage(), $email) ? 'adresse_refusee'
+            : (nl_domaine_inconnu($e->getMessage(), $email) ? 'domaine_inconnu' : null);
+        nl_diag(match ($cause) {
+            'adresse_refusee' => 'adresse du visiteur refusée par la messagerie (liste noire), sans alerte : ',
+            'domaine_inconnu' => 'domaine de l\'adresse du visiteur inexistant, sans alerte : ',
+            default           => 'SMTP (confirmation) : ',
+        } . $e->getMessage());
         $annul = nl_modifier(NL_STOCK, static function (array &$ab) use ($email, $res): bool {
             return nl_annuler($ab, $email, $res['jeton'], $res['precedent']);
         });
         if (!$annul['ok']) {
             nl_diag('annulation impossible après échec SMTP : ' . $annul['raison']);
         }
-        if ($refusee) {                                    // pas une panne : le visiteur change d'adresse
-            nl_evenement('adresse_refusee', ['lang' => $langue]);
-            nl_repondre_inscription($langue, $T['refusee'], 400);
+        if ($cause !== null) {                             // pas une panne : le visiteur corrige ou change d'adresse
+            nl_evenement($cause, ['lang' => $langue]);
+            nl_repondre_inscription($langue, $T[$cause === 'adresse_refusee' ? 'refusee' : 'domaine'], 400);
         }
         nl_evenement('erreur_envoi', ['lang' => $langue]);
         if (function_exists('nsy_alerte_owner')) {
