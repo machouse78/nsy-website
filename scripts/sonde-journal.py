@@ -98,9 +98,12 @@ Restent bloquants, avec ou sans l'option :
   - un AH01276 sur un répertoire dont `deploy/` livre l'index : ce n'est pas
     un scanner, c'est notre index qui manque en ligne ;
   - ces mêmes motifs ailleurs que dans `~/ik-logs/error.log*` ;
-  - un delta plus gros que le plafond de relecture : rien n'est toléré sur une
-    lecture partielle, et l'état s'arrête à ce qui a été LU (l'appel suivant
-    montre la suite).
+  - un delta plus gros que le plafond de relecture qui reste coupé : rien n'est
+    toléré sur une lecture partielle, et l'état s'arrête à ce qui a été LU (l'appel
+    suivant montre la suite). Depuis le 21/12/2026, tant que ce qui a été lu est
+    propre, la sonde enchaîne ELLE-MÊME les passages (PASSAGES_MAX au plus) : un
+    dimanche de robots ne bloque plus le relevé du lundi. Une ligne grave arrête
+    aussitôt, sans passage de plus.
 
 ⚠️ ROTATION DE MINUIT (24/09/2026). Apache tourne `error.log` en
 `error.log-<date>` : ce fichier est NOUVEAU pour la sonde, tout son contenu
@@ -164,6 +167,8 @@ ETAT = os.path.join(SECRETS, "sonde-journal-etat.json")
 SITE = "https://www.nsy.fr/"
 AMONT = r"upstream HTTP (0|429|503)\b"      # refus du fournisseur LLM, pas une erreur PHP
 PLAFOND = 30000                              # octets relus au maximum par fichier
+PASSAGES_MAX = 10                            # passages enchaînés au plus quand seul le plafond coupe
+PAUSE_PASSAGES = 2                           # secondes entre deux passages (un STOR + un DELE FTP chacun)
 CIBLES_MAX = 12                              # cibles affichées par motif toléré
 
 # Bruit de scanners (--tolere-scanners) : des requêtes qu'Apache refuse AVANT
@@ -505,89 +510,124 @@ def main() -> int:
     if os.path.exists(etat_f):
         with open(etat_f, encoding="utf-8") as fh:
             etat = json.load(fh)
+    premier = not etat
 
-    try:
-        out = interroge({k: {"taille": v["taille"], "inode": v.get("inode", 0), "tete": v.get("tete", "")}
-                         for k, v in etat.items()})
-    except (*all_errors, urllib.error.URLError, OSError, ValueError) as err:
-        print(f"❌ sonde en échec : {err}")
-        return 1
-
-    print(f"[sonde] PHP {out.get('php')} — {SITE}")
     vierge = True
-    toleres = Counter()                      # bruit de scanners, par motif, tous fichiers
+    toleres = Counter()                      # bruit de scanners, par motif, tous fichiers, tous passages
     a_lire = 0                               # refus ModSecurity visant un fichier à nous
-    for f, v in sorted(out["fichiers"].items()):
-        if f not in etat and not v.get("suite_de"):
-            print(f"  {f} : {v['taille']} o (référence)")
-            continue
-        # Copie du journal tourné (24/10/2026) : nouvelle pour l'état, mais c'est la suite d'un
-        # fichier suivi — relue depuis l'ancien décalage que le serveur rend dans `depuis`.
-        prec = etat[f]["taille"] if f in etat else v.get("depuis", 0)
-        delta = v["taille"] - prec
-        print(f"  {f} : {prec} -> {v['taille']} o (delta {delta:+d})"
-              f"{' ROTATION' if v.get('rotation') else ''}"
-              f"{' — SUITE du journal tourné à minuit' if v.get('suite_de') else ''}")
-        if not v.get("nouveau"):
-            continue
-        lignes = [l for l in v["nouveau"].splitlines() if l.strip()]
-        # Le journal de l'HÉBERGEMENT est celui dont le débordement fait bloquer
-        # le site : il ne tolère que le bruit de scanners (--tolere-scanners),
-        # refusé par Apache avant tout script. --tolere-amont ne vaut que pour
-        # le journal du chatbot, et seulement pour un refus du fournisseur LLM.
-        graves, amont, bruit, notes, alertes = trie(f, lignes, tolere_amont, tolere_scanners)
-        a_lire += len(alertes)
-        # Une lecture PARTIELLE ne tolère rien : la fin du delta n'a pas été vue.
-        # L'état s'arrête à ce qui a été lu — l'appel suivant montrera la suite.
-        # Le serveur arrête `taille` à la dernière fin de ligne lue et donne la vraie taille du
-        # fichier dans `taille_fichier` (23/10/2026) ; une réponse sans elle (ancien PHP, bancs)
-        # garde l'ancien calcul.
-        depart = v["depuis"] if "depuis" in v else (0 if v.get("rotation") else etat[f]["taille"])
-        fin_fichier = v.get("taille_fichier", v["taille"])
-        tronque = fin_fichier - depart > PLAFOND
-        if tronque:
-            if "taille_fichier" not in v:
-                v["taille"] = depart + PLAFOND
-            notes.append(f"⛔ delta de {fin_fichier - depart} o, plafond de relecture {PLAFOND} o : "
-                         f"{fin_fichier - v['taille']} o NON RELUS — relancer la sonde pour la suite")
-        elif fin_fichier > v["taille"]:
-            notes.append(f"{fin_fichier - v['taille']} o d'une ligne en cours d'écriture : relus au prochain passage")
-        vierge = vierge and not graves and not tronque
-        if graves:
-            print("  ----- NOUVEAU -----")
-            print("\n".join(graves))
-            print("  -------------------")
-        if amont:
-            print("  ----- NOUVEAU (refus amont du fournisseur, toléré) -----")
-            print("\n".join(amont))
-            print("  -------------------")
-        for motif, cibles in bruit.items():
-            toleres[motif] += sum(cibles.values())
-            print(f"  toléré, bruit de scanners — {motif} : {sum(cibles.values())} ligne(s)")
-            for cible, n in cibles.most_common(CIBLES_MAX):
-                print(f"      {n:>4} × {cible}")
-            if len(cibles) > CIBLES_MAX:
-                print(f"           … et {len(cibles) - CIBLES_MAX} autre(s) cible(s)")
-        for note in notes + alertes:
-            print("  " + note)
+    passage = 0
+    # PASSAGES SUCCESSIFS (owner, 21/12/2026 : « oui, fais-le sur les deux sondes »). Le serveur ne
+    # relit au plus que PLAFOND octets par fichier et par appel. Vécu : dernière sonde le dimanche
+    # 10 h, le journal du dimanche avait grossi d'environ 53 Ko — des robots seulement — et la sonde
+    # du lundi 9 h 30 s'arrêtait sur cette lecture partielle : relevé hebdomadaire bloqué pour rien.
+    # Désormais, tant que tout ce qui a été LU est sans ligne grave et que seul le plafond a coupé,
+    # la sonde enchaîne elle-même un passage depuis l'état qu'elle vient d'écrire. La moindre ligne
+    # grave arrête aussitôt (règle du 30/08/2026), et PASSAGES_MAX borne la relecture.
+    while True:
+        passage += 1
+        try:
+            out = interroge({k: {"taille": v["taille"], "inode": v.get("inode", 0), "tete": v.get("tete", "")}
+                             for k, v in etat.items()})
+        except (*all_errors, urllib.error.URLError, OSError, ValueError) as err:
+            print(f"❌ sonde en échec : {err}")
+            return 1
 
-    os.makedirs(os.path.dirname(etat_f), exist_ok=True)
-    with open(etat_f, "w", encoding="utf-8") as fh:
-        json.dump(out["fichiers"], fh)
-    if not etat:
+        if passage == 1:
+            print(f"[sonde] PHP {out.get('php')} — {SITE}")
+        else:
+            print(f"  ↻ passage {passage} : la suite de ce que le plafond a coupé")
+        tronques = 0
+        for f, v in sorted(out["fichiers"].items()):
+            if f not in etat and not v.get("suite_de"):
+                print(f"  {f} : {v['taille']} o (référence)")
+                continue
+            # Copie du journal tourné (24/10/2026) : nouvelle pour l'état, mais c'est la suite d'un
+            # fichier suivi — relue depuis l'ancien décalage que le serveur rend dans `depuis`.
+            prec = etat[f]["taille"] if f in etat else v.get("depuis", 0)
+            delta = v["taille"] - prec
+            if passage > 1 and delta == 0 and not v.get("nouveau"):
+                continue                    # déjà montré au premier passage
+            print(f"  {f} : {prec} -> {v['taille']} o (delta {delta:+d})"
+                  f"{' ROTATION' if v.get('rotation') else ''}"
+                  f"{' — SUITE du journal tourné à minuit' if v.get('suite_de') else ''}")
+            if not v.get("nouveau"):
+                continue
+            lignes = [l for l in v["nouveau"].splitlines() if l.strip()]
+            # Le journal de l'HÉBERGEMENT est celui dont le débordement fait bloquer
+            # le site : il ne tolère que le bruit de scanners (--tolere-scanners),
+            # refusé par Apache avant tout script. --tolere-amont ne vaut que pour
+            # le journal du chatbot, et seulement pour un refus du fournisseur LLM.
+            graves, amont, bruit, notes, alertes = trie(f, lignes, tolere_amont, tolere_scanners)
+            a_lire += len(alertes)
+            # Une lecture PARTIELLE ne tolère rien : la fin du delta n'a pas été vue.
+            # L'état s'arrête à ce qui a été lu — le passage suivant montrera la suite.
+            # Le serveur arrête `taille` à la dernière fin de ligne lue et donne la vraie taille du
+            # fichier dans `taille_fichier` (23/10/2026) ; une réponse sans elle (ancien PHP, bancs)
+            # garde l'ancien calcul.
+            depart = v["depuis"] if "depuis" in v else (0 if v.get("rotation") else etat[f]["taille"])
+            fin_fichier = v.get("taille_fichier", v["taille"])
+            tronque = fin_fichier - depart > PLAFOND
+            if tronque:
+                if "taille_fichier" not in v:
+                    v["taille"] = depart + PLAFOND
+                notes.append(f"⛔ delta de {fin_fichier - depart} o, plafond de relecture {PLAFOND} o : "
+                             f"{fin_fichier - v['taille']} o NON RELUS à ce passage")
+            elif fin_fichier > v["taille"]:
+                notes.append(f"{fin_fichier - v['taille']} o d'une ligne en cours d'écriture : relus au prochain passage")
+            # Le plafond seul ne rend plus « NON VIERGE » ici : il décide d'un passage de plus
+            # (voir la boucle des passages). Une ligne grave, elle, arrête tout de suite.
+            vierge = vierge and not graves
+            tronques += tronque
+            if graves:
+                print("  ----- NOUVEAU -----")
+                print("\n".join(graves))
+                print("  -------------------")
+            if amont:
+                print("  ----- NOUVEAU (refus amont du fournisseur, toléré) -----")
+                print("\n".join(amont))
+                print("  -------------------")
+            for motif, cibles in bruit.items():
+                toleres[motif] += sum(cibles.values())
+                print(f"  toléré, bruit de scanners — {motif} : {sum(cibles.values())} ligne(s)")
+                for cible, n in cibles.most_common(CIBLES_MAX):
+                    print(f"      {n:>4} × {cible}")
+                if len(cibles) > CIBLES_MAX:
+                    print(f"           … et {len(cibles) - CIBLES_MAX} autre(s) cible(s)")
+            for note in notes + alertes:
+                print("  " + note)
+
+        # L'état est écrit à CHAQUE passage : une sonde interrompue reprend où elle en était.
+        os.makedirs(os.path.dirname(etat_f), exist_ok=True)
+        with open(etat_f, "w", encoding="utf-8") as fh:
+            json.dump(out["fichiers"], fh)
+        if premier or not tronques:
+            break
+        if vierge and passage < PASSAGES_MAX:
+            etat = out["fichiers"]
+            time.sleep(PAUSE_PASSAGES)
+            continue
+        # Plafond encore atteint : ligne grave déjà vue, ou PASSAGES_MAX passages sans voir la fin.
+        # Rien n'est toléré sur une lecture partielle ; l'appel suivant montrera la suite.
+        vierge = False
+        print(f"  ⛔ lecture incomplète après {passage} passage(s) : relancer la sonde pour la suite")
+        break
+
+    en_passages = f" (relu en {passage} passages)" if passage > 1 else ""
+    if premier:
         print("[sonde] référence posée — relance la sonde après l'exécution à surveiller")
         return 0
     if not vierge:
-        print("[sonde] ⛔ JOURNAL NON VIERGE — STOPPER le traitement")
+        print("[sonde] ⛔ JOURNAL NON VIERGE — STOPPER le traitement" + en_passages)
         return 2
     if toleres:
         # Jamais « VIERGE » quand des lignes ont été tolérées : le rapport au
         # owner doit pouvoir reprendre cette ligne telle quelle, et être vrai.
         detail = ", ".join(f"{m.split()[0]} × {n}" for m, n in toleres.items())
         print(f"[sonde] AUCUNE ERREUR À NOUS — bruit de scanners toléré : {detail}"
-              + (f" — ⚠️ {a_lire} cible(s) À NOUS refusée(s) par l'hébergeur, à lire" if a_lire else ""))
+              + (f" — ⚠️ {a_lire} cible(s) À NOUS refusée(s) par l'hébergeur, à lire" if a_lire else "")
+              + en_passages)
     else:
-        print("[sonde] JOURNAL VIERGE")
+        print("[sonde] JOURNAL VIERGE" + en_passages)
     return 0
 
 

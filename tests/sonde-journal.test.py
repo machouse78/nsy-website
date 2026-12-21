@@ -329,6 +329,105 @@ c, s, e = joue(S, {LOG: (gros, fin_gros, 1000 + sonde.PLAFOND + 4321)})
 t("plafond, nouveau format : l'état reste sur la fin de ligne rendue par le serveur", c, 2, s,
   [f"{1000 + sonde.PLAFOND + 4321 - fin_gros} o NON RELUS"], vrai=e[LOG]["taille"] == fin_gros)
 
+# PASSAGES SUCCESSIFS (21/12/2026) : quand seul le plafond coupe et que ce qui a été lu est propre, la
+# sonde enchaîne elle-même un passage depuis l'état qu'elle vient d'écrire. Vécu : un dimanche de
+# robots (~53 Ko) a bloqué le relevé du lundi sur une lecture partielle.
+sonde.PAUSE_PASSAGES = 0
+
+
+def joue_passages(args, reponses, etat):
+    """(code, sortie, état écrit, `depuis` envoyé à chaque appel). Une réponse par appel."""
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump(etat, fh)
+    envoyes, file = [], list(reponses)
+
+    def interroge(depuis):
+        envoyes.append(json.loads(json.dumps(depuis)))
+        return json.loads(json.dumps(file.pop(0)))
+    sonde.interroge = interroge
+    sys.argv = ["sonde-journal.py", "--etat", fh.name] + args
+    tampon = io.StringIO()
+    with contextlib.redirect_stdout(tampon):
+        code = sonde.main()
+    with open(fh.name, encoding="utf-8") as lu:
+        ecrit = json.load(lu)
+    os.unlink(fh.name)
+    return code, tampon.getvalue(), ecrit, envoyes
+
+
+PROPRE = "\n".join([refuse("/.git")] * 40) + "\n"       # lignes entières, bruit de scanners seul
+FIN = 1000 + sonde.PLAFOND + 5000                        # la vraie taille du journal : deux passages
+
+
+def rep_log(depart, texte, fin=FIN, **extra):
+    return {"ok": True, "php": "8.5.12", "fichiers": {
+        LOG: {"taille": depart + len(texte.encode()), "taille_fichier": fin, "nouveau": texte, **extra},
+        CHAT: {"taille": 1000}}}
+
+
+ETAT0 = {LOG: {"taille": 1000}, CHAT: {"taille": 1000}}
+r1 = rep_log(1000, PROPRE)
+r2 = rep_log(r1["fichiers"][LOG]["taille"], PROPRE * 3, fin=r1["fichiers"][LOG]["taille"] + len((PROPRE * 3).encode()))
+c, s, e, env = joue_passages(S, [r1, r2], ETAT0)
+t("plafond, lecture propre : un 2e passage tout seul, depuis l'état du 1er, et code 0", c, 0, s,
+  ["NON RELUS à ce passage", "↻ passage 2", "AUCUNE ERREUR À NOUS", "(relu en 2 passages)"],
+  ["NON VIERGE", "relancer la sonde"],
+  vrai=len(env) == 2 and env[1][LOG]["taille"] == r1["fichiers"][LOG]["taille"]
+  and e[LOG]["taille"] == r2["fichiers"][LOG]["taille"])
+t("le bruit des deux passages est additionné dans la ligne finale", c, 0, s, ["AH01630 × 160"])
+c, s, _, _ = joue_passages(S + ["--bref"], [r1, r2], ETAT0)
+t("--bref : toujours deux lignes, le verdict dit les passages", c, 0, s,
+  ["(relu en 2 passages)"], ["↻"], vrai=len(s.strip().splitlines()) == 2)
+
+r1g = rep_log(1000, PROPRE + PHP_FATAL + "\n")
+c, s, _, env = joue_passages(S, [r1g, r2], ETAT0)
+t("plafond + ligne grave au 1er passage : STOP sans 2e passage", c, 2, s,
+  ["PHP Fatal error", "lecture incomplète après 1 passage(s)", "NON VIERGE"], ["↻ passage 2"],
+  vrai=len(env) == 1)
+
+r2g = rep_log(r1["fichiers"][LOG]["taille"], PROPRE + PHP_FATAL + "\n",
+              fin=r1["fichiers"][LOG]["taille"] + len((PROPRE + PHP_FATAL + "\n").encode()))
+c, s, _, env = joue_passages(S, [r1, r2g], ETAT0)
+t("ligne grave au 2e passage : NON VIERGE, et le verdict dit les passages", c, 2, s,
+  ["↻ passage 2", "PHP Fatal error", "NON VIERGE — STOPPER le traitement (relu en 2 passages)"], [],
+  vrai=len(env) == 2)
+
+garde = sonde.PASSAGES_MAX
+sonde.PASSAGES_MAX = 3
+sans_fin, d = [], 1000
+for _ in range(4):
+    sans_fin.append(rep_log(d, PROPRE, fin=d + sonde.PLAFOND * 9))
+    d += len(PROPRE.encode())
+c, s, e, env = joue_passages(S, sans_fin, ETAT0)
+t("toujours coupé : PASSAGES_MAX passages puis NON VIERGE, l'état sur ce qui a été LU", c, 2, s,
+  ["lecture incomplète après 3 passage(s) : relancer la sonde", "NON VIERGE"],
+  vrai=len(env) == 3 and e[LOG]["taille"] == sans_fin[2]["fichiers"][LOG]["taille"])
+sonde.PASSAGES_MAX = garde
+
+c, s, _, env = joue_passages(S, [rep_log(1000, PROPRE, fin=1000 + len(PROPRE.encode()))], ETAT0)
+t("sous le plafond : un seul passage, verdict sans mention de passages", c, 0, s,
+  ["AUCUNE ERREUR À NOUS"], ["↻", "relu en"], vrai=len(env) == 1)
+
+# Le matin du 21/12/2026 : la copie tournée à minuit, à relire depuis l'ancien décalage, dépasse le plafond.
+TOURNE = "~/ik-logs/error.log-20261220"
+t1 = {"ok": True, "php": "8.5.12", "fichiers": {
+    LOG: {"taille": 600, "inode": 9, "tete": "c" * 32, "rotation": True, "depuis": 0, "taille_fichier": 600,
+          "nouveau": refuse("/.env") + "\n"},
+    TOURNE: {"taille": 34558, "inode": 8, "tete": "b" * 32, "suite_de": True,      # coupé au plafond
+             "depuis": 4600, "taille_fichier": 57941, "nouveau": PROPRE},
+    CHAT: {"taille": 1000}}}
+reste = PROPRE * 2
+t2 = {"ok": True, "php": "8.5.12", "fichiers": {
+    LOG: {"taille": 600, "inode": 9, "tete": "c" * 32},
+    TOURNE: {"taille": 57941, "inode": 8, "tete": "b" * 32, "depuis": t1["fichiers"][TOURNE]["taille"],
+             "taille_fichier": 57941, "nouveau": reste},
+    CHAT: {"taille": 1000}}}
+c, s, e, env = joue_passages(S, [t1, t2], {LOG: {"taille": 4600, "inode": 8, "tete": "b" * 32}, CHAT: {"taille": 1000}})
+t("21/12 : copie tournée au-delà du plafond → suite relue au 2e passage, code 0", c, 0, s,
+  ["SUITE du journal tourné à minuit", "↻ passage 2", "AUCUNE ERREUR À NOUS", "(relu en 2 passages)"],
+  vrai=len(env) == 2 and env[1][TOURNE]["taille"] == t1["fichiers"][TOURNE]["taille"]
+  and e[TOURNE]["taille"] == 57941)
+
 # Copie du journal tourné (24/10/2026) : nouvelle pour l'état, mais SUITE d'un fichier suivi.
 def joue_rep(args, rep, etat):
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
