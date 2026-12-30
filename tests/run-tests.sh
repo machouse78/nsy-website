@@ -33,6 +33,8 @@ echo "── Déploiement FTP : envois atomiques, faux serveur sans réseau (ftp
 python3 -B tests/ftp-atomique.test.py
 echo "── Statistiques : collaborations YouTube (stats-collector.php, sans réseau) ──"
 docker run --rm -v "$PWD:/app" php:8.5-cli-alpine php /app/tests/stats-youtube-collab.test.php
+echo "── Statistiques : journal d'accès partagé, seules les lignes de nsy.fr comptent (stats-collector.php, sans réseau) ──"
+docker run --rm --network none -v "$PWD:/app:ro" php:8.5-cli-alpine php /app/tests/stats-domaines.test.php
 echo "── Ansley : agrandir / réduire le panneau (navigateur réel) ──"
 node tests/ansley-plein-ecran.test.mjs
 echo "✅ SUITE COMPLÈTE OK"

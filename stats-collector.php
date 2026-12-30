@@ -231,6 +231,19 @@ $stats = [
 $PERI_DEFAUT = 'site';
 $PERIMETRES = [];
 $JOURNAL_URL = static fn(string $slug): string => 'https://www.nsy.fr/' . $slug;
+/* ── FILTRE DE DOMAINE (30/12/2026) ───────────────────────────────────────────
+   L'hébergement porte plusieurs sites et un SEUL journal d'accès : depuis le 29/12/2026, les
+   visites d'un autre site entraient dans l'audience de nsy.fr. L'hébergeur préfixe chaque ligne
+   par le domaine demandé : une ligne qui PORTE un domaine n'est gardée que s'il est dans
+   log_domaines ; une ligne SANS domaine l'est toujours (rien ne permet de la trier). Réglage
+   surchargeable dans _secret/kpi.php (un TABLEAU ; [] = aucun filtre). */
+$DOMAINES_SITE = $cfg['log_domaines'] ?? null;
+if (!is_array($DOMAINES_SITE)) {
+    $DOMAINES_SITE = ['nsy.fr', 'www.nsy.fr'];
+}
+$DOMAINES_SITE = array_values(array_filter(array_map(
+    static fn ($d): string => strtolower(trim((string) $d)), $DOMAINES_SITE)));
+$horsDomaine = 0;   // lignes d'un AUTRE domaine, écartées avant l'archive et avant tout comptage
 $logDir = (getenv('HOME') ?: dirname(__DIR__)) . '/ik-logs';
 $files = array_merge(glob("$logDir/access.log") ?: [], glob("$logDir/access.log-*") ?: []);
 // ── Archive quotidienne des logs bruts (owner, 22/08/2026) ───────────────────
@@ -255,10 +268,11 @@ if ($target < date('Y-m-d', strtotime('-30 days')) && is_file($archFile)) {
     $archTmp = "$archDir/.$target.tmp.gz";
     $archH = @gzopen($archTmp, 'wb6');
 }
-// Infomaniak préfixe chaque ligne par le vhost (« nsy.fr IP - - [... ») — préfixe optionnel.
+// Infomaniak préfixe chaque ligne par le vhost (« nsy.fr IP - - [... ») — préfixe optionnel,
+// CAPTURÉ (groupe 1, vide quand la ligne n'en porte pas) : c'est lui que lit le filtre de domaine.
 // La TAILLE de réponse est capturée : elle sert à reconnaître les sondes de
 // disponibilité du chatbot dans l'historique d'avant le marqueur explicite.
-$re = '#^(?:[a-z0-9.-]+ )?(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) (\S+) "([^"]*)" "([^"]*)"#';
+$re = '#^(?:([a-z0-9.-]+) )?(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) (\S+) "([^"]*)" "([^"]*)"#';
 $parsedFiles = 0;
 
 foreach ($files as $f) {
@@ -271,11 +285,18 @@ foreach ($files as $f) {
     $read = str_ends_with($f, '.gz') ? 'gzgets' : 'fgets';
     while (($line = $read($h)) !== false) {
         if (!str_contains($line, $targetLog)) continue;
-        // Ligne BRUTE archivée avant tout filtre : l'archive doit être la tranche
-        // complète, y compris ce que le parseur d'aujourd'hui ne sait pas lire.
+        $lisible = (bool) preg_match($re, $line, $m);
+        // FILTRE DE DOMAINE : la ligne d'un AUTRE site de l'hébergement s'arrête ici, avant
+        // l'archive et avant tout comptage. Sans préfixe ($m[1] vide) ou illisible, elle passe.
+        if ($lisible && $m[1] !== '' && $DOMAINES_SITE && !in_array($m[1], $DOMAINES_SITE, true)) {
+            $horsDomaine++;
+            continue;
+        }
+        // Ligne BRUTE archivée avant tout AUTRE filtre : l'archive doit être la tranche
+        // complète du site, y compris ce que le parseur d'aujourd'hui ne sait pas lire.
         if ($archH) { gzwrite($archH, $line); $archLignes++; }
-        if (!preg_match($re, $line, $m)) continue;
-        [, $ip, , $method, $path, $status, $size, $ref, $ua] = $m;
+        if (!$lisible) continue;
+        [, , $ip, $quand, $method, $path, $status, $size, $ref, $ua] = $m;
         $stats['hits']++;
         $clean = strtok($path, '?') ?: $path;
         // Périmètre + définition de « page vue » PROPRE À CHAQUE APPLICATION :
@@ -414,7 +435,7 @@ foreach ($files as $f) {
             // Parcours : horodatage + séquence de pages par visite (hash éphémère).
             // 30 min d'inactivité = NOUVELLE visite — sinon un retour le soir sur
             // la même machine donnerait une « visite » de plusieurs heures.
-            $dt = DateTime::createFromFormat('d/M/Y:H:i:s O', $m[2]);
+            $dt = DateTime::createFromFormat('d/M/Y:H:i:s O', $quand);
             $ts = $dt ? $dt->getTimestamp() : 0;
             if (!isset($stats['visites'][$vh])) {
                 $stats['visites'][$vh] = ['first' => $ts, 'last' => $ts, 'pages' => []];
@@ -828,6 +849,7 @@ $day = [
     'perimetres'  => $perimetres,
     'status'      => $stats['status'],
     'log_files'   => $parsedFiles,
+    'log_hors_domaine' => $horsDomaine,   // lignes d'un autre site du même hébergement, écartées
 ];
 
 // ── 2. Facebook (API Graph) — état du JOUR de collecte ───────────────────────
@@ -1733,7 +1755,9 @@ if (($day['hits'] ?? 0) === 0) {
     flock($fh, LOCK_UN);
     fclose($fh);
     echo json_encode(['ok' => true, 'date' => $target, 'conserve' => true,
-        'motif' => 'aucune ligne de log pour cette date (rétention hébergeur) — historique inchangé'],
+        'motif' => 'aucune ligne de log pour cette date (rétention hébergeur) — historique inchangé',
+        // de quoi distinguer « date hors rétention » de « tout était à un autre domaine »
+        'fichiers_lus' => $parsedFiles, 'lignes_autres_domaines' => $horsDomaine],
         JSON_UNESCAPED_UNICODE);
     exit;
 }
@@ -1792,5 +1816,6 @@ fclose($fh);
 
 echo json_encode(['ok' => true, 'date' => $target, 'visiteurs' => $day['visiteurs'],
     'pages_vues' => $day['pages_vues'], 'ai_hits' => $day['ai_hits'],
-    'fb_abonnes' => $fb['abonnes'], 'jours_en_historique' => count($hist['days'])],
+    'fb_abonnes' => $fb['abonnes'], 'jours_en_historique' => count($hist['days']),
+    'lignes_autres_domaines' => $horsDomaine],
     JSON_UNESCAPED_UNICODE);
